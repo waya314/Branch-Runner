@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Branch runner</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:manipulation;-webkit-user-select:none;user-select:none}
+  canvas{display:block;width:100vw;height:100vh}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#faf9f5}
+  #hud{position:fixed;top:18px;right:24px;text-align:right;pointer-events:none}
+  #hud .label{font-size:10px;letter-spacing:.32em;opacity:.45}
+  #hud .val{font-size:28px;letter-spacing:.04em;font-variant-numeric:tabular-nums;margin-top:2px}
+  #hud .val small{font-size:14px;opacity:.5}
+  #hud .best{font-size:11px;letter-spacing:.2em;opacity:.45;margin-top:6px}
+  #msg{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+       pointer-events:none;text-align:center;transition:opacity .4s}
+  #msg .big{font-size:22px;letter-spacing:.4em;margin-bottom:14px}
+  #msg .sub{font-size:12px;letter-spacing:.25em;opacity:.6;line-height:2}
+  #msg .box{background:rgba(0,0,0,.72);padding:26px 40px;border:1px solid rgba(250,249,245,.18)}
+  #hint{position:fixed;left:0;right:0;bottom:16px;text-align:center;font-size:10px;letter-spacing:.3em;opacity:.35;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud" class="mono">
+  <div class="label">DISTANCE</div>
+  <div class="val" id="dist">0<small>.0</small></div>
+  <div class="best" id="best">BEST 0</div>
+</div>
+<div id="msg" class="mono"><div class="box"><div class="big" id="msgBig">BRANCH RUNNER</div><div class="sub" id="msgSub"></div></div></div>
+<div id="hint" class="mono">SPACE / TAP : SWITCH ROUTE &nbsp;·&nbsp; ↑ ↓ : CHOOSE</div>
+<script>
+(() => {
+'use strict';
+
+/* ===== constants ===== */
+const COLOR='#faf9f5', RGB='250,249,245', LINE_ALPHA=0.8;
+const DIRS4=[{x:1,y:0},{x:0,y:1},{x:-1,y:0},{x:0,y:-1}];
+const OUT=[{x:0,y:-1},{x:1,y:-1},{x:1,y:0},{x:1,y:1},{x:0,y:1}]; // up → down
+const SPEED0=1.4, SPEED_MAX=4.5, SPEED_GAIN=0.012;
+
+const cv=document.getElementById('c'), ctx=cv.getContext('2d');
+const distEl=document.getElementById('dist'), bestEl=document.getElementById('best');
+const msg=document.getElementById('msg'), msgBig=document.getElementById('msgBig'), msgSub=document.getElementById('msgSub');
+
+const rnd=Math.random;
+const randInt=(a,b)=>a+Math.floor(rnd()*(b-a+1));
+const K=(x,y)=>x+','+y;
+const dot=(a,b)=>a.x*b.x+a.y*b.y;
+const same=(a,b)=>a.x===b.x&&a.y===b.y;
+function shuffle(a){for(let i=a.length-1;i>0;i--){const j=Math.floor(rnd()*(i+1));[a[i],a[j]]=[a[j],a[i]];}return a;}
+
+let best=0;
+try{ best=parseFloat(localStorage.getItem('branchRunnerBest'))||0; }catch(e){}
+
+/* ===== state ===== */
+let W,H,dpr,cell,R,offY,hopR;
+let occ,cross,paths,nodes,lastNode;
+let route,nextNode,nodeIdx,deadEnd,failNode,failBranch;
+let t,t0,speed,state,dieT,overAt,nodesPassed;
+let camX,camGoal,selFlash=0,pulses=[];
+
+const wx=x=>x*cell+cell/2;
+const wy=y=>offY+y*cell+cell/2;
+
+function mkPath(cells,dead){
+  let mn=Infinity,mx=-Infinity;
+  for(const c of cells){if(c.x<mn)mn=c.x;if(c.x>mx)mx=c.x;}
+  return {cells,dead,minX:mn,maxX:mx};
+}
+
+/* ===== init ===== */
+function init(){
+  dpr=Math.min(window.devicePixelRatio||1,2);
+  W=innerWidth;H=innerHeight;
+  cv.width=W*dpr;cv.height=H*dpr;
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  cell=Math.max(20,Math.min(32,Math.round(H/26)));
+  R=Math.floor(H/cell); offY=(H-R*cell)/2; hopR=cell*0.3;
+
+  occ=new Map();cross=new Set();paths=[];nodes=[];pulses=[];
+  const mid=Math.floor(R/2);
+  const intro=[];
+  for(let x=-40;x<=16;x++){intro.push({x,y:mid});occ.set(K(x,mid),x===16?'S':'H');}
+  const n0=intro[intro.length-1]; n0.node=true;
+  paths.push(mkPath(intro,false));
+  nodes.push(n0); lastNode=n0;
+
+  route=intro.slice();
+  nextNode=n0; nodeIdx=route.length-1;
+  deadEnd=false; failNode=null; failBranch=null;
+  t=t0=41; speed=SPEED0; nodesPassed=0;
+  camX=camGoal=wx(1)-W*0.1;
+  ensure();
+  updateHud();
+}
+
+/* ===== world generation: node N0 → node N1 ===== */
+function genSegment(){
+  const N0=lastNode;
+  for(let attempt=0;attempt<60;attempt++){
+    const G=randInt(14,22);
+    const N1={x:N0.x+G,y:randInt(4,R-5),node:true};
+    const T={x:N1.x-1,y:N1.y};
+    const log=[];
+    const set=(x,y,v)=>{const k=K(x,y);log.push([k,occ.get(k),cross.has(k)]);occ.set(k,v);};
+    const rollback=()=>{for(let i=log.length-1;i>=0;i--){const[k,v,c]=log[i];if(v===undefined)occ.delete(k);else occ.set(k,v);if(!c)cross.delete(k);}};
+    const inB=(x,y,maxX)=>x>=N0.x&&x<=maxX&&y>=1&&y<=R-2;
+    const canMove=(h,d,maxX)=>{
+      const nx=h.x+d.x,ny=h.y+d.y;
+      if(!inB(nx,ny,maxX))return null;
+      const k=K(nx,ny),ty=occ.get(k);
+      if(ty===undefined)return{cells:[{x:nx,y:ny}],cross:null};
+      if((ty==='H'&&d.y!==0)||(ty==='V'&&d.x!==0)){
+        const mx=nx+d.x,my=ny+d.y;
+        if(inB(mx,my,maxX)&&!occ.has(K(mx,my)))return{cells:[{x:nx,y:ny},{x:mx,y:my}],cross:k};
+      }
+      return null;
+    };
+
+    set(N1.x,N1.y,'S');set(T.x,T.y,'S');
+    const n=randInt(2,5);
+    const idxs=shuffle([0,1,2,3,4]).slice(0,n);
+    for(const i of idxs)set(N0.x+OUT[i].x,N0.y+OUT[i].y,'R');
+
+    const makeWalker=i=>{const d=OUT[i];const f={x:N0.x+d.x,y:N0.y+d.y};return{cells:[N0,f],head:f,dir:d,oi:i};};
+    const commit=(w,d,m)=>{
+      set(w.head.x,w.head.y,same(w.dir,d)?(d.y===0?'H':'V'):'S');
+      m.cells.forEach((c,i)=>{
+        if(m.cross&&i===0){set(c.x,c.y,'X');cross.add(m.cross);}
+        else set(c.x,c.y,'S');
+        w.cells.push(c);
+      });
+      w.head=m.cells[m.cells.length-1];w.dir=d;
+    };
+    const wander=(w,steps,maxX,straightW,bias)=>{
+      for(let s=0;s<steps;s++){
+        const opts=[];let tot=0;
+        for(const d of DIRS4){
+          if(dot(d,w.dir)<0)continue;
+          const m=canMove(w.head,d,maxX);if(!m)continue;
+          let wt=same(d,w.dir)?straightW:1;
+          if(bias)wt*=d.x>0?bias:(d.x<0?1/bias:1);
+          if(m.cross)wt*=1.5;
+          opts.push([d,m,wt]);tot+=wt;
+        }
+        if(!opts.length)return;
+        let r=rnd()*tot,o=opts[0];
+        for(const op of opts){r-=op[2];if(r<=0){o=op;break;}}
+        commit(w,o[0],o[1]);
+      }
+    };
+
+    // the one real route
+    const si=randInt(0,n-1);
+    const sv=makeWalker(idxs[si]);
+    wander(sv,randInt(G,G*2),T.x,2.2,1.15);
+    const moves=bfs(sv,T,canMove,T.x);
+    if(!moves){rollback();continue;}
+    let ok=true;
+    for(const d of moves){
+      const nx=sv.head.x+d.x,ny=sv.head.y+d.y;
+      if(nx===T.x&&ny===T.y){commit(sv,d,{cells:[{x:nx,y:ny}],cross:null});continue;}
+      const m=canMove(sv.head,d,T.x);
+      if(!m){ok=false;break;}
+      commit(sv,d,m);
+    }
+    if(!ok||sv.head.x!==T.x||sv.head.y!==T.y){rollback();continue;}
+    set(T.x,T.y,sv.dir.x===1&&sv.dir.y===0?'H':'S');
+    sv.cells.push(N1);
+
+    // fake routes: all die before the next node
+    const ws=[sv];
+    for(let i=0;i<n;i++){
+      if(i===si)continue;
+      const w=makeWalker(idxs[i]);
+      wander(w,randInt(5,Math.round(G*1.6)),N1.x-2,2.0,1.0);
+      set(w.head.x,w.head.y,'S');
+      w.dead=true; ws.push(w);
+    }
+    ws.sort((a,b)=>a.oi-b.oi);
+    N0.branches=ws.map(w=>{const p=mkPath(w.cells,!!w.dead);paths.push(p);return p;});
+    N0.sel=randInt(0,n-1);
+    nodes.push(N1);lastNode=N1;
+    return;
+  }
+  // fallback: straight
+  const N1={x:N0.x+12,y:N0.y,node:true};
+  const cells=[N0];
+  for(let x=N0.x+1;x<=N1.x;x++){const c=x===N1.x?N1:{x,y:N0.y};cells.push(c);occ.set(K(x,N0.y),x===N1.x?'S':'H');}
+  const p=mkPath(cells,false);paths.push(p);
+  N0.branches=[p];N0.sel=0;
+  nodes.push(N1);lastNode=N1;
+}
+
+function bfs(w,T,canMove,maxX){
+  const sk=(x,y,d)=>x+','+y+','+d.x+','+d.y;
+  const q=[{x:w.head.x,y:w.head.y,d:w.dir}];
+  const prev=new Map();prev.set(sk(q[0].x,q[0].y,q[0].d),null);
+  for(let qi=0;qi<q.length;qi++){
+    const s=q[qi];
+    if(s.x===T.x&&s.y===T.y){
+      const mv=[];let k=sk(s.x,s.y,s.d);
+      while(prev.get(k)){const p=prev.get(k);mv.push(p.d);k=p.k;}
+      return mv.reverse();
+    }
+    for(const d of DIRS4){
+      if(dot(d,s.d)<0)continue;
+      let ex,ey;
+      if(s.x+d.x===T.x&&s.y+d.y===T.y){ex=T.x;ey=T.y;}
+      else{const m=canMove(s,d,maxX);if(!m)continue;const l=m.cells[m.cells.length-1];ex=l.x;ey=l.y;}
+      const nk=sk(ex,ey,d);
+      if(prev.has(nk))continue;
+      prev.set(nk,{k:sk(s.x,s.y,s.d),d});
+      q.push({x:ex,y:ey,d});
+    }
+  }
+  return null;
+}
+
+function ensure(){
+  while(wx(lastNode.x)<camX+W+cell*30||!lastNode.branches&&false)genSegment();
+  if(nextNode)while(!nextNode.branches)genSegment();
+}
+function prune(){
+  const lim=Math.floor(camX/cell)-60;
+  paths=paths.filter(p=>p.maxX>=lim);
+  nodes=nodes.filter(n=>n.x>=lim);
+  for(const k of occ.keys())if(parseInt(k,10)<lim-10){occ.delete(k);cross.delete(k);}
+}
+
+/* ===== circle position along the route ===== */
+function piecePos(j,u){
+  const c=route[j],p=route[j-1]||c,n=route[j+1];
+  const cx=wx(c.x),cy=wy(c.y),h=cell/2;
+  const d1x=c.x-p.x,d1y=c.y-p.y;
+  const Ax=cx-d1x*h,Ay=cy-d1y*h;
+  if(!n){const v=Math.min(1,u*2);return[Ax+(cx-Ax)*v,Ay+(cy-Ay)*v];}
+  const d2x=n.x-c.x,d2y=n.y-c.y;
+  const Bx=cx+d2x*h,By=cy+d2y*h;
+  if(c.node){
+    if(u<0.5){const v=u*2;return[Ax+(cx-Ax)*v,Ay+(cy-Ay)*v];}
+    const v=(u-0.5)*2;return[cx+(Bx-cx)*v,cy+(By-cy)*v];
+  }
+  if(d1x===d2x&&d1y===d2y){
+    const x=Ax+(Bx-Ax)*u;let y=Ay+(By-Ay)*u;
+    if(d1y===0&&cross.has(K(c.x,c.y))){const dx=x-cx;if(Math.abs(dx)<hopR)y=cy-Math.sqrt(hopR*hopR-dx*dx);}
+    return[x,y];
+  }
+  const a=(1-u)*(1-u),b=2*u*(1-u),e=u*u;
+  return[a*Ax+b*cx+e*Bx,a*Ay+b*cy+e*By];
+}
+function dotPos(tt){const j=Math.floor(tt+0.5);return piecePos(j,tt+0.5-j);}
+
+/* ===== drawing ===== */
+function tracePath(cs,hops){
+  const h=cell/2;
+  ctx.beginPath();
+  ctx.moveTo(wx(cs[0].x),wy(cs[0].y));
+  for(let i=1;i<cs.length-1;i++){
+    const p=cs[i-1],c=cs[i],n=cs[i+1];
+    const d1x=c.x-p.x,d1y=c.y-p.y,d2x=n.x-c.x,d2y=n.y-c.y;
+    const cx=wx(c.x),cy=wy(c.y);
+    if(d1x===d2x&&d1y===d2y){
+      if(d1y===0&&cross.has(K(c.x,c.y))){
+        if(d1x>0){ctx.lineTo(cx-hopR,cy);ctx.arc(cx,cy,hopR,Math.PI,0,false);}
+        else{ctx.lineTo(cx+hopR,cy);ctx.arc(cx,cy,hopR,0,Math.PI,true);}
+        if(hops)hops.push({x:cx,y:cy});
+      }
+      ctx.lineTo(cx+d2x*h,cy+d2y*h);
+    }else{
+      ctx.lineTo(cx-d1x*h,cy-d1y*h);
+      ctx.quadraticCurveTo(cx,cy,cx+d2x*h,cy+d2y*h);
+    }
+  }
+  const e=cs[cs.length-1];
+  ctx.lineTo(wx(e.x),wy(e.y));
+}
+
+function draw(time,dx,dy){
+  ctx.globalCompositeOperation='source-over';ctx.globalAlpha=1;
+  ctx.fillStyle='#000';ctx.fillRect(0,0,W,H);
+
+  // grid
+  ctx.strokeStyle=`rgba(${RGB},0.045)`;ctx.lineWidth=1;ctx.beginPath();
+  const c0=Math.floor(camX/cell);
+  for(let c=c0;c<=c0+Math.ceil(W/cell)+1;c++){const x=Math.round(c*cell-camX)+0.5;ctx.moveTo(x,offY);ctx.lineTo(x,offY+R*cell);}
+  for(let r=0;r<=R;r++){const y=Math.round(offY+r*cell)+0.5;ctx.moveTo(0,y);ctx.lineTo(W,y);}
+  ctx.stroke();
+
+  ctx.save();ctx.translate(-camX,0);
+  ctx.lineJoin='round';ctx.lineCap='round';
+  const hops=[],ends=[];
+  const vl=camX/cell-2,vr=(camX+W)/cell+2;
+  ctx.strokeStyle=COLOR;ctx.lineWidth=1.5;ctx.globalAlpha=LINE_ALPHA;
+  for(const p of paths){
+    if(p.maxX<vl||p.minX>vr)continue;
+    tracePath(p.cells,hops);ctx.stroke();
+    if(p.dead)ends.push(p.cells[p.cells.length-1]);
+  }
+  for(const hp of hops){
+    ctx.globalAlpha=1;ctx.strokeStyle='#000';ctx.lineWidth=5;ctx.lineCap='butt';
+    ctx.beginPath();ctx.arc(hp.x,hp.y,hopR,Math.PI*1.27,Math.PI*1.73);ctx.stroke();
+    ctx.globalAlpha=LINE_ALPHA;ctx.strokeStyle=COLOR;ctx.lineWidth=1.5;ctx.lineCap='round';
+    ctx.beginPath();ctx.arc(hp.x,hp.y,hopR,Math.PI,Math.PI*2);ctx.stroke();
+  }
+  ctx.fillStyle=COLOR;ctx.globalAlpha=LINE_ALPHA;
+  for(const e of ends){ctx.beginPath();ctx.arc(wx(e.x),wy(e.y),1.8,0,Math.PI*2);ctx.fill();}
+
+  // after a miss: reveal the real route
+  if((state==='dying'||state==='over')&&failNode){
+    const real=failNode.branches.find(b=>!b.dead);
+    const a=0.45+0.35*Math.sin(time*5);
+    ctx.globalAlpha=a;ctx.lineWidth=3.5;ctx.strokeStyle=COLOR;
+    tracePath(real.cells,null);ctx.stroke();
+    ctx.lineWidth=1.5;
+  }
+
+  // selected route stub at the next node
+  if(nextNode&&nextNode.branches&&(state==='play'||state==='ready')){
+    const b=nextNode.branches[nextNode.sel];
+    const stub=b.cells.slice(0,Math.min(4,b.cells.length));
+    ctx.globalCompositeOperation='lighter';
+    ctx.globalAlpha=0.18+0.25*selFlash;ctx.lineWidth=10;
+    tracePath(stub,null);ctx.stroke();
+    ctx.globalCompositeOperation='source-over';
+    ctx.globalAlpha=1;ctx.lineWidth=3.5;
+    tracePath(stub,null);ctx.stroke();
+    ctx.lineWidth=1.5;
+  }
+
+  // nodes
+  for(const n of nodes){
+    if(n.x<vl||n.x>vr)continue;
+    const isNext=n===nextNode&&(state==='play'||state==='ready');
+    const r=cell*(isNext?0.2+0.04*Math.sin(time*6):0.15);
+    ctx.globalAlpha=1;ctx.fillStyle='#000';
+    ctx.beginPath();ctx.arc(wx(n.x),wy(n.y),r,0,Math.PI*2);ctx.fill();
+    ctx.globalAlpha=isNext?1:LINE_ALPHA;ctx.strokeStyle=COLOR;ctx.lineWidth=isNext?2:1.5;ctx.stroke();
+  }
+  // pass pulses
+  for(const p of pulses){
+    ctx.globalAlpha=Math.max(0,1-p.t)*0.8;ctx.lineWidth=1.5;
+    ctx.beginPath();ctx.arc(wx(p.x),wy(p.y),cell*(0.2+p.t*1.6),0,Math.PI*2);ctx.stroke();
+  }
+  ctx.restore();
+
+  // the circle
+  let vis=1;
+  if(state==='dying'){vis=Math.max(0,1-dieT/1.4)*(0.5+0.5*Math.sign(Math.sin(dieT*40)));}
+  if(state==='over')vis=0;
+  if(vis>0){
+    const sx=dx-camX;
+    const blink=0.5+0.5*Math.sin(time*Math.PI*2*0.7);
+    ctx.globalCompositeOperation='lighter';
+    const gr=cell*(2.2+0.6*blink);
+    const g=ctx.createRadialGradient(sx,dy,0,sx,dy,gr);
+    g.addColorStop(0,`rgba(${RGB},${(0.28+0.27*blink)*vis})`);
+    g.addColorStop(0.35,`rgba(${RGB},${(0.07+0.08*blink)*vis})`);
+    g.addColorStop(1,`rgba(${RGB},0)`);
+    ctx.fillStyle=g;ctx.beginPath();ctx.arc(sx,dy,gr,0,Math.PI*2);ctx.fill();
+    ctx.globalCompositeOperation='source-over';
+    ctx.globalAlpha=(0.5+0.5*blink)*vis;
+    ctx.fillStyle=COLOR;ctx.beginPath();ctx.arc(sx,dy,cell*0.18,0,Math.PI*2);ctx.fill();
+    ctx.globalAlpha=1;
+  }
+}
+
+/* ===== HUD / messages ===== */
+function updateHud(){
+  const d=Math.max(0,t-t0);
+  distEl.innerHTML=Math.floor(d)+'<small>.'+Math.floor((d%1)*10)+'</small>';
+  bestEl.textContent='BEST '+Math.floor(best);
+}
+function showMsg(big,sub){msgBig.textContent=big;msgSub.innerHTML=sub;msg.style.opacity=1;}
+function hideMsg(){msg.style.opacity=0;}
+
+/* ===== input ===== */
+function press(step){
+  if(state==='ready'){state='play';hideMsg();return;}
+  if(state==='over'){
+    if(performance.now()-overAt>450){init();state='play';hideMsg();}
+    return;
+  }
+  if(state==='play'&&nextNode&&nextNode.branches){
+    const k=nextNode.branches.length;
+    nextNode.sel=(nextNode.sel+step+k)%k;
+    selFlash=1;
+  }
+}
+addEventListener('keydown',e=>{
+  if(e.repeat)return;
+  if(e.code==='Space'||e.code==='Enter'||e.code==='ArrowDown'||e.code==='KeyS'){press(1);e.preventDefault();}
+  else if(e.code==='ArrowUp'||e.code==='KeyW'){press(-1);e.preventDefault();}
+});
+cv.addEventListener('pointerdown',e=>{e.preventDefault();press(1);});
+
+let rt;
+addEventListener('resize',()=>{clearTimeout(rt);rt=setTimeout(()=>{init();state='ready';showMsg('BRANCH RUNNER','SPACE / TAP TO START');},200);});
+
+/* ===== loop ===== */
+let last=performance.now(),pruneT=0;
+function frame(now){
+  const dt=Math.min(0.05,(now-last)/1000);last=now;
+
+  if(state==='play'){
+    speed=Math.min(SPEED_MAX,SPEED0+(t-t0)*SPEED_GAIN);
+    t+=speed*dt;
+    // the circle reaches a node: it takes the selected route
+    if(nextNode&&t>=nodeIdx-0.5){
+      ensure();
+      const nd=nextNode,b=nd.branches[nd.sel];
+      for(let i=1;i<b.cells.length;i++)route.push(b.cells[i]);
+      pulses.push({x:nd.x,y:nd.y,t:0});
+      if(b.dead){failNode=nd;failBranch=b;nextNode=null;deadEnd=true;}
+      else{nextNode=b.cells[b.cells.length-1];nodeIdx=route.length-1;nodesPassed++;}
+    }
+    if(deadEnd&&t>=route.length-1){t=route.length-1;state='dying';dieT=0;}
+  }else if(state==='dying'){
+    dieT+=dt;
+    if(dieT>1.5){
+      state='over';overAt=performance.now();
+      const d=t-t0;
+      const isBest=d>best;
+      if(isBest){best=d;try{localStorage.setItem('branchRunnerBest',String(best));}catch(e){}}
+      showMsg('LOST',`DISTANCE ${d.toFixed(1)} &nbsp;·&nbsp; NODES ${nodesPassed}<br>${isBest?'NEW BEST<br>':''}SPACE / TAP TO RETRY`);
+    }
+  }
+
+  const [dx,dy]=dotPos(t);
+  // camera: keep the circle left-ish and the next node in view
+  let goal=dx-W*0.3;
+  if(nextNode)goal=Math.max(goal,wx(nextNode.x)+cell*4-W);
+  goal=Math.min(goal,dx-W*0.06);
+  camGoal=goal;
+  camX+=(camGoal-camX)*(1-Math.exp(-dt*2.2));
+  ensure();
+  pruneT+=dt;if(pruneT>3){pruneT=0;prune();}
+
+  selFlash=Math.max(0,selFlash-dt*3);
+  for(const p of pulses)p.t+=dt*1.5;
+  pulses=pulses.filter(p=>p.t<1);
+
+  draw(now/1000,dx,dy);
+  updateHud();
+  requestAnimationFrame(frame);
+}
+
+init();
+state='ready';
+showMsg('BRANCH RUNNER','ONLY ONE ROUTE CONTINUES<br>SWITCH ROUTES BEFORE THE CIRCLE HITS THE POINT<br><br>SPACE / TAP TO START');
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
